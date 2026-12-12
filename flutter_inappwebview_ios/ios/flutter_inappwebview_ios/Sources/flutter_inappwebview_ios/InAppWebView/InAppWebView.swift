@@ -7,6 +7,7 @@
 
 import Flutter
 import Foundation
+import os
 @preconcurrency import WebKit
 
 public class InAppWebView: WKWebView, UIScrollViewDelegate, WKUIDelegate,
@@ -288,10 +289,11 @@ public class InAppWebView: WKWebView, UIScrollViewDelegate, WKUIDelegate,
     
     @available(iOS 13.0, *)
     public override func buildMenu(with builder: UIMenuBuilder) {
-        // disableContextMenu takes the whole edit menu away: canPerformAction
-        // filters only selector actions, and WebKit adds its own items
-        // (Translate, Search Web, Share) to the menu it builds here. The main
-        // menu (keyboard shortcuts) is left alone.
+        // With disableContextMenu the edit menu is emptied after WebKit has
+        // filled it. canPerformAction only filters selector actions, while
+        // WebKit adds UIActions of its own here (Copy Link with Highlight,
+        // Translate, Search Web, Share). The main menu (keyboard shortcuts)
+        // is left alone. EditMenuGate stops the menu being shown at all.
         if #available(iOS 16.0, *), settings?.disableContextMenu == true, builder.system != .main {
             super.buildMenu(with: builder)
             builder.replaceChildren(ofMenu: .root) { _ in [] }
@@ -384,6 +386,9 @@ public class InAppWebView: WKWebView, UIScrollViewDelegate, WKUIDelegate,
     }
 
     public func prepare() {
+        if #available(iOS 16.0, *), settings?.disableContextMenu == true {
+            EditMenuGate.install()
+        }
         if #available(iOS 17.2, *) {
             // Fix https://github.com/pichillilorenzo/flutter_inappwebview/issues/1947
             NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillShow(notification:)),
@@ -671,7 +676,15 @@ public class InAppWebView: WKWebView, UIScrollViewDelegate, WKUIDelegate,
             configuration.allowsInlineMediaPlayback = settings.allowsInlineMediaPlayback
             configuration.suppressesIncrementalRendering = settings.suppressesIncrementalRendering
             configuration.selectionGranularity = WKSelectionGranularity.init(rawValue: settings.selectionGranularity)!
-            
+
+            #if compiler(>=6.0)
+            // Writing Tools has no menu identifier to remove, so it is turned
+            // off here instead (iOS 18 SDK and later).
+            if #available(iOS 18.0, *), settings.disableContextMenu {
+                configuration.writingToolsBehavior = .none
+            }
+            #endif
+
             if settings.allowUniversalAccessFromFileURLs {
                 configuration.setValue(settings.allowUniversalAccessFromFileURLs, forKey: "allowUniversalAccessFromFileURLs")
             }
@@ -3601,5 +3614,56 @@ if(window.\(JavaScriptBridgeJS.get_JAVASCRIPT_BRIDGE_NAME())[\(_callHandlerID)] 
     
     deinit {
         debugPrint("InAppWebView - dealloc")
+    }
+}
+
+/// Keeps UIKit from showing its edit menu over a web view whose context menu
+/// is disabled. Emptying the menu in buildMenu is not enough on iOS 27, which
+/// adds a Siri item to the menu after the responder chain has built it.
+@available(iOS 16.0, *)
+@MainActor
+enum EditMenuGate {
+    private static var installed = false
+    private static var reported = false
+    private static let log = Logger(subsystem: "com.pichillilorenzo.flutter_inappwebview", category: "EditMenuGate")
+
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        let type = UIEditMenuInteraction.self
+        guard let original = class_getInstanceMethod(type, #selector(UIEditMenuInteraction.presentEditMenu(with:))),
+              let gated = class_getInstanceMethod(type, #selector(UIEditMenuInteraction.gatedPresentEditMenu(with:)))
+        else {
+            log.error("presentEditMenu(with:) not found; the edit menu is not gated")
+            return
+        }
+        method_exchangeImplementations(original, gated)
+    }
+
+    /// Whether [view] belongs to a web view that shows no edit menu.
+    static func blocks(_ view: UIView?) -> Bool {
+        var current = view
+        while let candidate = current {
+            if let webView = candidate as? InAppWebView {
+                guard webView.settings?.disableContextMenu == true else { return false }
+                if !reported {
+                    reported = true
+                    log.notice("the edit menu over a web view with disableContextMenu was not shown")
+                }
+                return true
+            }
+            current = candidate.superview
+        }
+        return false
+    }
+}
+
+@available(iOS 16.0, *)
+extension UIEditMenuInteraction {
+    // Once EditMenuGate.install() has exchanged the two, this runs in place of
+    // presentEditMenu(with:), and the call below reaches UIKit's own method.
+    @objc fileprivate func gatedPresentEditMenu(with configuration: UIEditMenuConfiguration) {
+        if EditMenuGate.blocks(view) { return }
+        gatedPresentEditMenu(with: configuration)
     }
 }
