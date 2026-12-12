@@ -288,6 +288,15 @@ public class InAppWebView: WKWebView, UIScrollViewDelegate, WKUIDelegate,
     
     @available(iOS 13.0, *)
     public override func buildMenu(with builder: UIMenuBuilder) {
+        // disableContextMenu takes the whole edit menu away: canPerformAction
+        // filters only selector actions, and WebKit adds its own items
+        // (Translate, Search Web, Share) to the menu it builds here. The main
+        // menu (keyboard shortcuts) is left alone.
+        if #available(iOS 16.0, *), settings?.disableContextMenu == true, builder.system != .main {
+            super.buildMenu(with: builder)
+            builder.replaceChildren(ofMenu: .root) { _ in [] }
+            return
+        }
         if #available(iOS 16.0, *) {
             if let menu = contextMenu {
                 let contextMenuSettings = ContextMenuSettings()
